@@ -1,0 +1,7 @@
+# Keep CircuitPython source as LF so it drops straight onto a CIRCUITPY drive
+*.py text eol=lf
+*.md text eol=lf
+# Treat device assets/libraries as binary (no EOL munging)
+*.bmp binary
+*.pcf binary
+*.mpy binary

@@ -1,0 +1,15 @@
+# Never commit real credentials
+secrets.py
+
+# CircuitPython / macOS / Windows filesystem cruft that can appear on CIRCUITPY
+__pycache__/
+*.pyc
+.Trashes/
+.fseventsd/
+.metadata_never_index
+.metadata_never_index_unless_rootfs
+.TemporaryItems/
+._*
+System Volume Information/
+Thumbs.db
+.DS_Store
