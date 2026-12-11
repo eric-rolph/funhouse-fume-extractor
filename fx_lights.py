@@ -146,7 +146,7 @@ class LightShow:
 
         # Slider cursor: brighten the LED/block under the finger.
         if slider is not None and p != 0:
-            idx = int(slider * (self.NUM - 1) + 0.5)
+            idx = max(0, min(self.NUM - 1, int(slider * (self.NUM - 1) + 0.5)))
             buf[idx] = _lerp(buf[idx], 0xFFFFFF, 0.7)
 
     def update(self, now, level=0.0, beat=False, slider=None):

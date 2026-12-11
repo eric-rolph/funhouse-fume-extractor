@@ -14,7 +14,6 @@ Everything is time-sliced on one PWM channel and driven by update(now), which
 you must call every main-loop pass. No time.sleep() anywhere.
 """
 
-import math
 import pwmio
 
 # Scales as semitone offsets from the root note. All are "no wrong notes"
@@ -124,7 +123,7 @@ class Synth:
                 self._note_off()
             return
         notes = self._scale_notes(3)
-        i = int(pos * (len(notes) - 1) + 0.5)
+        i = max(0, min(len(notes) - 1, int(pos * (len(notes) - 1) + 0.5)))
         midi = notes[i]
         self._ribbon_active = True
         if midi != self._ribbon_midi:

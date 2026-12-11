@@ -4,6 +4,8 @@ secrets.py
 # CircuitPython / macOS / Windows filesystem cruft that can appear on CIRCUITPY
 __pycache__/
 *.pyc
+.pytest_cache/
+*.egg-info/
 .Trashes/
 .fseventsd/
 .metadata_never_index
