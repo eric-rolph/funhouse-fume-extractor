@@ -31,6 +31,7 @@ Main screen:
     Pad 8   = toggle drum/bass beat
 """
 
+import gc
 import time
 import board
 import displayio
@@ -39,6 +40,11 @@ import terminalio
 import adafruit_imageload
 import adafruit_sgp30
 from adafruit_funhouse import FunHouse
+
+try:
+    import supervisor
+except ImportError:
+    supervisor = None
 
 from fx_fan import FanController, SPEED_STEPS  # noqa: F401
 from fx_music import Synth
@@ -49,6 +55,35 @@ from fx_lights import LightShow
 TEMP_OFFSET_C = 0.0
 
 STATE_START, STATE_RUN = 0, 1
+LOOP_SLEEP_S = 0.02
+PUSH_INTERVAL_MS = 15000
+MAX_PUSH_BACKOFF_MS = 300000
+
+_TICKS_PERIOD = 1 << 29
+_TICKS_MAX = _TICKS_PERIOD - 1
+_TICKS_HALFPERIOD = _TICKS_PERIOD // 2
+
+
+def ticks_ms():
+    """Return monotonic integer ms, preferring wrap-safe supervisor.ticks_ms()."""
+    if supervisor is not None and hasattr(supervisor, "ticks_ms"):
+        return supervisor.ticks_ms()
+    return int(time.monotonic() * 1000)
+
+
+def ticks_diff(ticks1, ticks2):
+    """Signed difference (ticks1 - ticks2) in ms, safe across 29-bit wraparound."""
+    if supervisor is not None and hasattr(supervisor, "ticks_ms"):
+        diff = (ticks1 - ticks2) & _TICKS_MAX
+        return ((diff + _TICKS_HALFPERIOD) & _TICKS_MAX) - _TICKS_HALFPERIOD
+    return ticks1 - ticks2
+
+
+def next_push_interval_ms(failures):
+    """Return Adafruit IO retry interval in ms with exponential backoff."""
+    if failures <= 0:
+        return PUSH_INTERVAL_MS
+    return min(PUSH_INTERVAL_MS * (2 ** failures), MAX_PUSH_BACKOFF_MS)
 
 
 def celsius_to_fahrenheit(temp_c, offset_c=TEMP_OFFSET_C):
@@ -96,9 +131,13 @@ def main(max_iters=None):
     # ------------------------------------------------------------ hardware ---
     i2c = board.I2C()
 
-    sgp30 = adafruit_sgp30.Adafruit_SGP30(i2c)
-    sgp30.iaq_init()
-    sgp30.set_iaq_baseline(0x8973, 0x8AAE)
+    try:
+        sgp30 = adafruit_sgp30.Adafruit_SGP30(i2c)
+        sgp30.iaq_init()
+        sgp30.set_iaq_baseline(0x8973, 0x8AAE)
+    except OSError as err:
+        print("SGP30 init failed:", err)
+        sgp30 = None
 
     fan = FanController(i2c)
 
@@ -182,13 +221,18 @@ def main(max_iters=None):
 
     # --------------------------------------------------------------- state ---
     state = STATE_START
+    io_enabled = False
     connected = False
+    push_failures = 0
+    push_interval_ms = PUSH_INTERVAL_MS
 
     prev = {"up": False, "sel": False, "down": False,
             "c6": False, "c7": False, "c8": False}
-    last_frame = 0.0
-    last_sensor = 0.0
-    last_push = 0.0
+    prev_ms = None
+    uptime_ms = 0
+    last_frame_ms = None
+    last_sensor_ms = None
+    last_push_ms = 0
     fumes = 0
 
     def rising(name, value):
@@ -212,14 +256,18 @@ def main(max_iters=None):
             ),
         )
 
-    def enter_main():
-        nonlocal state, last_sensor
+    def enter_main(now_ms):
+        nonlocal state, last_sensor_ms, last_push_ms, tile_start, tile_connecting
         scene_group[0] = tile_main
+        tile_start = None
+        tile_connecting = None
+        gc.collect()
         set_conn_icon()
         for r in block_rects:
             viz_group.append(r)
         update_status()
-        last_sensor = 0.0  # force an immediate sensor refresh
+        last_sensor_ms = None  # force an immediate sensor refresh
+        last_push_ms = now_ms
         state = STATE_RUN
         print("entering main; connected=", connected)
 
@@ -229,7 +277,15 @@ def main(max_iters=None):
     iters = 0
     while max_iters is None or iters < max_iters:
         iters += 1
-        now = time.monotonic()
+        now_ms = ticks_ms()
+        if prev_ms is None:
+            prev_ms = now_ms
+        else:
+            delta_ms = ticks_diff(now_ms, prev_ms)
+            if delta_ms > 0:
+                uptime_ms += delta_ms
+            prev_ms = now_ms
+        now = uptime_ms / 1000.0
         per = funhouse.peripherals
 
         up = rising("up", per.button_up)
@@ -241,15 +297,21 @@ def main(max_iters=None):
                 scene_group[0] = tile_connecting
                 try:
                     funhouse.network.connect()
+                    io_enabled = True
                     connected = True
+                    push_failures = 0
+                    push_interval_ms = PUSH_INTERVAL_MS
                     print("connected to Adafruit IO")
                 except Exception as err:  # noqa: BLE001 -- fall back to offline
+                    io_enabled = False
                     connected = False
                     print("connect failed, offline:", err)
-                enter_main()
+                enter_main(now_ms)
             elif down:  # No -> offline
+                io_enabled = False
                 connected = False
-                enter_main()
+                enter_main(now_ms)
+            time.sleep(LOOP_SLEEP_S)
             continue
 
         # ---- STATE_RUN ----
@@ -287,28 +349,51 @@ def main(max_iters=None):
         synth.update(now)
 
         # Light show ~20 fps (LED SPI + a few palette writes -- cheap).
-        if lights.is_on and (now - last_frame >= 0.05):
-            last_frame = now
+        if lights.is_on and (last_frame_ms is None or ticks_diff(now_ms, last_frame_ms) >= 50):
+            last_frame_ms = now_ms
             lights.update(now, synth.level, synth.beat, slider_pos)
 
         # Sensors + readouts once a second (I2C reads; keep the loop snappy).
-        if now - last_sensor >= 1.0:
-            last_sensor = now
-            fumes = sgp30.TVOC
-            show_text(hud_text, format_hud(per.temperature, per.pressure, TEMP_OFFSET_C))
+        if last_sensor_ms is None or ticks_diff(now_ms, last_sensor_ms) >= 1000:
+            last_sensor_ms = now_ms
+            fan.sync()
+            if sgp30 is not None:
+                try:
+                    fumes = sgp30.TVOC
+                except OSError as err:
+                    print("SGP30 I2C read failed:", err)
+            try:
+                temp_c = per.temperature
+                pressure_hpa = per.pressure
+            except OSError as err:
+                print("Env I2C read failed:", err)
+            else:
+                show_text(hud_text, format_hud(temp_c, pressure_hpa, TEMP_OFFSET_C))
             show_text(fume_text, format_fumes(fumes))
             show_text(fan_text, format_fan(fan.percent))
             show_text(rpm_text, format_rpm(fan.rpm))
 
-        # Push to Adafruit IO every 15 s when connected.
-        if connected and (now - last_push >= 15.0):
-            last_push = now
+        # Push to Adafruit IO with exponential backoff on failure.
+        if io_enabled and ticks_diff(now_ms, last_push_ms) >= push_interval_ms:
+            last_push_ms = now_ms
             try:
                 funhouse.network.push_to_io("fumes", fumes)
                 funhouse.network.push_to_io("fan-speed", fan.percent)
+                push_failures = 0
+                push_interval_ms = PUSH_INTERVAL_MS
+                if not connected:
+                    connected = True
+                    set_conn_icon()
                 print("data sent to Adafruit IO")
             except Exception as err:  # noqa: BLE001
-                print("push failed:", err)
+                push_failures += 1
+                push_interval_ms = next_push_interval_ms(push_failures)
+                if connected:
+                    connected = False
+                    set_conn_icon()
+                print("push failed:", err, "(retry in", push_interval_ms // 1000, "s)")
+
+        time.sleep(LOOP_SLEEP_S)
 
 
 if __name__ == "__main__":

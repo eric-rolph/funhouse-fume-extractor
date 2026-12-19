@@ -59,3 +59,31 @@ def test_rpm_returns_integer_or_negative_one_on_i2c_error():
 
     emc.raise_on_rpm = True
     assert fan.rpm == -1
+
+
+def test_apply_handles_i2c_oserror_and_sync_recovers(monkeypatch):
+    fan = FanController(object())
+    emc = FakeEMC2101LUT.instances[0]
+
+    orig_setattr = FakeEMC2101LUT.__setattr__
+
+    def flaky_setattr(self, name, value):
+        if name == "manual_fan_speed" and getattr(self, "fail_write", False):
+            raise OSError("I2C fan write failed")
+        orig_setattr(self, name, value)
+
+    monkeypatch.setattr(FakeEMC2101LUT, "__setattr__", flaky_setattr)
+
+    emc.fail_write = True
+    assert fan.step_down() == 80
+    assert fan.needs_sync is True
+    assert fan.apply() is False
+
+    # Subsequent sync retries and clears dirty state once bus recovers
+    emc.fail_write = False
+    assert fan.sync() is True
+    assert fan.needs_sync is False
+    assert emc.manual_fan_speed == 80
+    history_len = len(emc.speed_history)
+    assert fan.sync() is True
+    assert len(emc.speed_history) == history_len
