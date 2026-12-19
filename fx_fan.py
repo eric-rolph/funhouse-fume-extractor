@@ -31,6 +31,7 @@ class FanController:
         self._emc.pwm_frequency_divisor = 1
         self._emc.tach_limit = 3000            # generous ceiling for the RPM read
         self._index = start_index
+        self._dirty = False
         self.apply()
 
     @property
@@ -41,8 +42,24 @@ class FanController:
     def percent(self):
         return SPEED_STEPS[self._index]
 
+    @property
+    def needs_sync(self):
+        return self._dirty
+
     def apply(self):
-        self._emc.manual_fan_speed = self.percent
+        try:
+            self._emc.manual_fan_speed = self.percent
+            self._dirty = False
+            return True
+        except OSError as err:
+            self._dirty = True
+            print("Fan I2C write failed:", err)
+            return False
+
+    def sync(self):
+        if self._dirty:
+            return self.apply()
+        return True
 
     def step_up(self):
         if self._index < len(SPEED_STEPS) - 1:
